@@ -4,7 +4,7 @@ import streamlit as st
 from PIL import Image,ImageDraw,ImageFont,ImageOps
 import numpy as np
 from bundle import MODELS,LABELS
-st.set_page_config(page_title='Herbarium • Identifikasi daun',page_icon='🌿',layout='wide')
+st.set_page_config(page_title='Identifikasi daun',page_icon='🌿',layout='wide')
 st.markdown("""<style>
 .block-container{max-width:1140px;padding-top:2.7rem}
 .hero{background:#103f34;color:#f7f7eb;border-radius:20px;padding:30px 34px;margin:0 0 1.3rem}
@@ -44,9 +44,14 @@ def failure(exc):
     st.error('Pemrosesan gagal. '+(str(exc) if isinstance(exc,ValueError) and len(str(exc))<95 else 'Periksa kapasitas memori, bobot dan koneksi di log server.'))
 with st.sidebar:
     st.header('Pengaturan analisis')
-    key=st.selectbox('Model klasifikasi',MODELS)
-    roi=st.radio('Ekstraksi ROI',['M3','M4'],format_func=lambda x:('M3 · Kotak horizontal' if x=='M3' else 'M4 · Kotak berorientasi'))
-    st.caption('Grounding DINO menemukan kandidat daun. M4 memakai SAM untuk menentukan orientasi sehingga proses dapat lebih lama.')
+    model_choice=st.selectbox('Model klasifikasi', [*MODELS,'Kedua model'])
+    models=tuple(MODELS) if model_choice=='Kedua model' else (model_choice,)
+    if len(models)>1:st.caption('MobileNetV2 dan DINOv2 dijalankan bergantian pada kandidat yang sama.')
+    choice=st.radio('Ekstraksi ROI', ['M3 saja','M4 saja','Keduanya'])
+    methods={'M3 saja':('M3',),'M4 saja':('M4',),'Keduanya':('M3','M4')}[choice]
+    st.caption('M3 memakai kotak horizontal. M4 memakai SAM untuk menentukan orientasi dari kotak deteksi yang sama.')
+    if len(methods)==2:
+        st.caption('Kedua metode dijalankan bergantian untuk menghemat RAM. Setiap metode memiliki hasil voting sendiri.')
     quick=st.toggle('Pratinjau cepat · 1024 px',value=False)
     if quick:st.caption('Foto besar diperkecil sebelum deteksi. Hasil dapat berubah. Matikan untuk pengujian skripsi.')
     show=st.toggle('Tampilkan Grad-CAM',value=False)
@@ -74,86 +79,220 @@ except Exception:
     st.stop()
 if quick:im.thumbnail((1024,1024),Image.Resampling.LANCZOS)
 image_id=(hashlib.sha256(content).hexdigest(),quick)
-token=(image_id,key,roi)
 if st.session_state.get('memo',{}).get('id')!=image_id:
     st.session_state.memo={'id':image_id,'outputs':{}}
     st.session_state.pop('last_cam',None)
-    st.session_state.pop('last',None)
 memo=st.session_state.memo
-reuse=token in memo['outputs']
-go=st.button('Tampilkan hasil tersimpan' if reuse else 'Analisis foto',type='primary',width='stretch')
-if go and not reuse:
-    try:
-        with st.spinner('Menganalisis foto. Pemuatan pertama dapat memakan waktu…'):
-            t0=time.perf_counter()
-            eng=get_engine_v3()
-            setup=time.perf_counter()-t0
-            rows,_,outcome,elapsed,marks=eng.analyze(im,key,roi,memo)
-            del _
-            memo['outputs'][token]=(rows,outcome,elapsed+setup,{'Inisialisasi aplikasi':round(setup,3),**marks})
-    except Exception as exc:failure(exc)
-if token not in memo['outputs']:
+from engine import release_memory, memory_log
+from collections import OrderedDict
+import cv2
+
+pairs=[(k,m) for k in models for m in methods]
+outputs=memo['outputs']
+def token(pair):
+    return (image_id,*pair)
+
+# Satu Engine bersama. Semua perubahan model berada di dalam RLock Engine.
+def switch_if_needed(eng,k):
+    if eng.key is not None and eng.key!=k:
+        eng.net=eng.cam=eng.key=None
+        release_memory()
+        memory_log('pergantian classifier')
+
+# M4 dahulu agar enkoding SAM selesai sebelum classifier pertama dimuat.
+jobs=[(k,m) for k in models for m in reversed(methods) if token((k,m)) not in outputs]
+if jobs and st.button(f'Analisis foto · {len(jobs)} kombinasi',type='primary',width='stretch'):
+    failed_sam=False
+    for pos,(k,m) in enumerate(jobs,1):
+        if failed_sam and m=='M4':continue
+        try:
+            with st.spinner(f'{pos}/{len(jobs)} · {k} · {m}…'):
+                start=time.perf_counter()
+                eng=get_engine_v3()
+                with eng.lock:
+                    switch_if_needed(eng,k)
+                    setup=time.perf_counter()-start
+                    rows,crops,outcome,elapsed,marks=eng.analyze(im,k,m,memo)
+                    del crops
+                    outputs[token((k,m))]=(rows,outcome,elapsed+setup,
+                        {'Persiapan dan antrean':round(setup,3),**marks})
+                    release_memory()
+                    memory_log(k+' '+m+' selesai')
+        except Exception as exc:
+            st.error(f'{k} · {m} belum menghasilkan prediksi.')
+            failure(exc)
+            if 'boxes' not in memo:break
+            if m=='M4' and 'M4' not in memo:failed_sam=True
+
+results={p:outputs[token(p)] for p in pairs if token(p) in outputs}
+if not results:
     st.image(im,caption='Foto masukan',width='stretch')
     st.stop()
-rows,outcome,elapsed,marks=memo['outputs'][token]
-if reuse:st.caption('Hasil sesi digunakan kembali. Durasi di bawah berasal dari analisis sebelumnya.')
-with st.expander('Rincian waktu • detik'):
-    st.table([{'Tahap':k,'Detik':v} for k,v in marks.items()])
-    st.caption('Waktu server termasuk antrean dan persiapan model, tanpa unggah, tampilan dan Grad-CAM.')
-if not rows:
+if len(results)<len(pairs):
+    st.warning('Belum tersedia · '+', '.join(' '.join(p) for p in pairs if p not in results)+'. Klik Analisis foto untuk melengkapinya.')
+if not any(v[0] for v in results.values()):
     st.warning('Tidak ada kandidat daun yang ditemukan. Coba foto lebih dekat dengan cahaya merata.')
     st.image(im)
     st.stop()
-winner,fraction,tie=outcome
-a,b,c,d=st.columns([1.6,1,1,1])
-a.metric('Suara terbanyak',winner)
-b.metric('Proporsi suara',f'{fraction:.1%}')
-c.metric('Kandidat',len(rows))
-d.metric('Proses awal',f'{elapsed:.2f} s')
-st.caption(f'{key} · {roi} · Waktu mencakup pemuatan awal jika diperlukan, tanpa Grad-CAM. Jika spesies bercampur, baca hasil per kotak.')
-if tie:st.warning('Suara seri. Kelas seri yang pertama muncul dipilih sesuai aturan eksperimen.')
-out=draw(im,rows)
-st.image(out,caption='Hijau = ROI terpilih. Oranye = M4 kembali memakai kotak M3.',width='stretch')
-data=[dict(ID=r['id'],Spesies=r['label'],Softmax=round(r['confidence'],5),Deteksi=round(r['score'],5),
-           Sudut=round(r['angle'],2),Fallback=r['fallback'],KotakXYXY=str([round(v,2) for v in r['box']]),
-           ROI_XYXY=str([round(v,2) for v in r['rect']])) for r in rows]
+by_id={p:{r['id']:r for r in v[0]} for p,v in results.items()}
+ref=next(iter(by_id.values()))
+ids=list(ref)
+for (k,m),group in by_id.items():
+    if list(group)!=ids or any(not np.array_equal(group[i]['box'],ref[i]['box']) for i in ids):
+        st.error('Kotak deteksi berbeda. Unggah ulang foto untuk mengulang deteksi.')
+        st.stop()
+    other=next(g for (_,method),g in by_id.items() if method==m)
+    if any(not np.array_equal(group[i]['rect'],other[i]['rect']) or
+           group[i]['angle']!=other[i]['angle'] for i in ids):
+        st.error('Geometri ROI berbeda antar model. Unggah ulang foto.')
+        st.stop()
+
+st.subheader(f'{len(ids)} kandidat · {len(results)} hasil')
+st.caption('Voting dihitung terpisah per kombinasi. ID yang sama menunjukkan kotak deteksi yang sama.')
+summary=[]
+data=[]
+for (k,m),(rows,outcome,elapsed,marks) in results.items():
+    winner,frac,tie=outcome
+    summary.append({'Model':k,'ROI':m,'Prediksi foto':winner,
+                    'Suara':f"{sum(r['label']==winner for r in rows)}/{len(rows)} ({frac:.1%})",
+                    'Seri':'Ya' if tie else 'Tidak'})
+    for r in rows:
+        data.append(dict(Model=k,Metode=m,ID=r['id'],Spesies=r['label'],Softmax=round(r['confidence'],5),
+            Deteksi=round(r['score'],5),Sudut=round(r['angle'],2),Fallback=r['fallback'],
+            KotakXYXY=str([round(v,2) for v in r['box']]),ROI_XYXY=str([round(v,2) for v in r['rect']])))
+st.dataframe(summary,hide_index=True,width='stretch')
+if any(v[1][2] for v in results.values()):st.caption('Jika suara seri, kelas seri yang muncul pertama dipilih.')
+for m in methods:
+    groups=[by_id[k,m] for k in models if (k,m) in by_id]
+    if len(groups)==2:
+        diff=sum(groups[0][i]['label']!=groups[1][i]['label'] for i in ids)
+        st.write(f'**{m}** · Kedua model berbeda prediksi pada {diff} dari {len(ids)} kandidat.')
+if len(models)>1:st.caption('Kesepakatan dan skor softmax tidak menentukan model yang lebih akurat. Untuk mengukur akurasi diperlukan label acuan.')
+
+# Perkecil hanya gambar hasil untuk tampilan. ROI dan inferensi memakai citra semula.
+preview=im.copy()
+preview.thumbnail((1200,1200),Image.Resampling.LANCZOS)
+sx,sy=preview.width/im.width,preview.height/im.height
+for k in models:
+    active=[m for m in methods if (k,m) in results]
+    if not active:continue
+    st.markdown('### '+k)
+    if len(active)==2:
+        changed=sum(by_id[k,'M3'][i]['label']!=by_id[k,'M4'][i]['label'] for i in ids)
+        st.caption(f'Perubahan M3 ke M4 menghasilkan prediksi berbeda pada {changed} dari {len(ids)} kandidat.')
+    for col,m in zip(st.columns(len(active)),active):
+        rows,(winner,frac,tie),seconds,marks=results[k,m]
+        with col:
+            st.markdown(f'**{m} · {winner} · {frac:.1%} suara**')
+            scaled=[dict(r,rect=np.asarray(r['rect'])*[sx,sy,sx,sy]) for r in rows]
+            st.image(draw(preview,scaled),width='stretch')
+            if m=='M4':
+                n=sum(bool(r['fallback']) for r in rows)
+                st.caption(f'Oranye · {n} kandidat kembali memakai kotak M3.')
+            with st.expander(f'{k} · {m} · {seconds:.2f} detik'):
+                st.table([{'Tahap':name,'Detik':v} for name,v in marks.items()])
+del preview
+st.caption('Waktu meliputi antrean dan pemuatan. Deteksi serta geometri bisa dipakai ulang sehingga durasi antar kombinasi tidak bisa dibandingkan langsung. Grad-CAM dihitung terpisah.')
+
+from engine import frame224,rotated_crop
+cam_cache=memo.setdefault('gallery_cam',OrderedDict())
+def get_crop(p,i,arr):
+    r=by_id[p][i]
+    return frame224(rotated_crop(arr,r['rect'],r['angle']))
+
+def prepare_cams(arr,selected):
+    wanted=[(*p,i) for p in results for i in selected]
+    for ck in list(cam_cache):
+        if ck not in wanted:del cam_cache[ck]
+    eng=get_engine_v3()
+    # Selesaikan satu model untuk seluruh halaman sebelum pindah classifier.
+    order=sorted(models,key=lambda k:k!=eng.key)
+    for k in order:
+        pending=[ck for ck in wanted if ck[0]==k and ck not in cam_cache]
+        if not pending:continue
+        try:
+            with st.spinner(f'Grad-CAM · {k} · {len(pending)} potongan…'):
+                with eng.lock:
+                    switch_if_needed(eng,k)
+                    for ck in pending:
+                        _,m,i=ck
+                        crop=get_crop((k,m),i,arr)
+                        start=time.perf_counter()
+                        rgb,h,ov,label,prob,valid=eng.explain(k,crop)
+                        color=cv2.applyColorMap(np.uint8(h.clip(0,1)*255),cv2.COLORMAP_JET)[:,:,::-1].copy()
+                        cam_cache[ck]=(rgb,color,ov,label,valid,time.perf_counter()-start)
+                    release_memory()
+        except Exception as exc:failure(exc)
+
+def render_candidate(p,i,arr,detail_mode):
+    k,m=p
+    r=by_id[p][i]
+    st.markdown(f"**{k} · {m} · {r['label']} · {r['confidence']:.1%}**")
+    if r['fallback']:st.caption('Kotak M3 digunakan · '+r['fallback'].replace('_',' '))
+    elif m=='M4':st.caption(f"Sudut ROI {r['angle']:.1f}°")
+    ck=(k,m,i)
+    if not show or ck not in cam_cache:
+        if show:st.caption('Grad-CAM belum tersedia.')
+        st.image(get_crop(p,i,arr).clip(0,255).astype('uint8'),caption='ROI asli',width='stretch')
+    else:
+        rgb,color,ov,label,valid,duration=cam_cache[ck]
+        if not valid:
+            st.image(rgb,caption='ROI asli',width='stretch')
+            st.caption('Grad-CAM tidak memiliki variasi pada ROI ini.')
+        else:
+            for c,img,title in zip(st.columns(3),(rgb,color,ov),('ROI asli','Grad-CAM','Overlay')):
+                c.image(img,caption=title,width='stretch')
+            if label!=r['label']:st.warning(f'Grad-CAM untuk {label} berbeda dari prediksi batch.')
+        st.caption(f'Grad-CAM awal {duration:.2f} s')
+    if detail_mode:
+        with st.expander('Skor seluruh kelas · '+k+' '+m):
+            for name,q in sorted(zip(LABELS,r['probs']),key=lambda z:-z[1]):
+                st.progress(float(np.clip(q,0,1)),text=f'{name} · {q:.2%}')
+
 tab,detail=st.tabs(['Periksa kandidat','Tabel prediksi'])
 with tab:
-    idx=st.selectbox('Pilih ID daun',range(len(rows)),format_func=lambda i:f"{i+1} · {rows[i]['label']} · {rows[i]['confidence']:.1%}")
-    st.caption('Skor softmax adalah skor model di antara 10 kelas. Benda lain tetap dapat memperoleh skor tinggi.')
-    from engine import frame224,rotated_crop
-    if memo.get('crop_id')!=(roi,idx):
-        memo['crop']=frame224(rotated_crop(np.asarray(im),rows[idx]['rect'],rows[idx]['angle']))
-        memo['crop_id']=(roi,idx)
-    crop=memo['crop']
-    if show:
-        try:
-            with st.spinner('Menghitung Grad-CAM kandidat terpilih…'):
-                if st.session_state.get('last_cam',(None,))[0]!=(token,idx):
-                    tc=time.perf_counter()
-                    heat=get_engine_v3().explain(key,crop)
-                    st.session_state.last_cam=((token,idx),heat,time.perf_counter()-tc)
-                _,(rgb,h,ov,label,prob,valid),duration=st.session_state.last_cam
-                st.caption(f'Waktu Grad-CAM awal {duration:.2f} s')
-            if not valid:st.warning('Tidak ada variasi pada peta Grad-CAM.')
-            for col,img,text in zip(st.columns(3),[rgb,h.clip(0,1),ov],['ROI asli','Grad-CAM','Overlay']):
-                if text=='Grad-CAM':
-                    import cv2
-                    img=cv2.applyColorMap(np.uint8(img*255),cv2.COLORMAP_JET)[:,:,::-1].copy()
-                col.image(img,caption=text,width='stretch')
-            st.caption('Warna hangat menunjukkan kontribusi positif yang lebih kuat terhadap kelas prediksi pada ROI ini.')
-        except Exception as exc:failure(exc)
-    else:st.image(crop.clip(0,255).astype('uint8'),caption='ROI asli')
-    with st.expander('Skor seluruh kelas'):
-        for name,q in sorted(zip(LABELS,rows[idx]['probs']),key=lambda z:-z[1]):
-            st.progress(float(np.clip(q,0,1)),text=f'{name} · {q:.2%}')
-with detail:st.dataframe(data,hide_index=True,width='stretch')
+    view=st.radio('Tampilan ROI',['Galeri semua ROI','Satu kandidat'],horizontal=True)
+    st.caption('Potongan masukan berukuran 224 × 224 piksel. Satu kotak bisa memuat beberapa daun. Skor ditampilkan untuk 10 kelas.')
+    if show:st.caption('Warna hangat menunjukkan kontribusi positif yang lebih kuat. Skala warna dinormalisasi per potongan.')
+    single=view=='Satu kandidat'
+    if single:
+        selected=[st.selectbox('Pilih ID daun',ids)]
+    else:
+        size=min(4,8//len(results)) if show else min(12,24//len(results))
+        pages=(len(ids)+size-1)//size
+        page_labels=[f'{p+1} dari {pages} · ID {ids[p*size]}–{ids[min(len(ids),(p+1)*size)-1]}' for p in range(pages)]
+        page=page_labels.index(st.selectbox('Halaman',page_labels)) if pages>1 else 0
+        selected=ids[page*size:(page+1)*size]
+    arr=np.asarray(im)
+    if show:prepare_cams(arr,selected)
+    else:cam_cache.clear()
+    for i in selected:
+        with st.container(border=True):
+            st.markdown(f'**ID {i}**')
+            for m in methods:
+                active=[(k,m) for k in models if (k,m) in results]
+                if not active:continue
+                if len(models)==1:active=list(results)
+                for col,p in zip(st.columns(len(active)),active):
+                    with col:
+                        try:render_candidate(p,i,arr,single)
+                        except Exception as exc:failure(exc)
+                if len(models)==1:break
+    del arr
+with detail:
+    side=[{'ID':i,**{f'{k} · {m}':f"{g[i]['label']} ({g[i]['confidence']:.1%})" for (k,m),g in by_id.items()}} for i in ids]
+    st.dataframe(side,hide_index=True,width='stretch')
+    st.dataframe(data,hide_index=True,width='stretch')
 buf=io.StringIO()
 writer=csv.DictWriter(buf,fieldnames=list(data[0]))
 writer.writeheader()
 writer.writerows(data)
-png=io.BytesIO()
-out.save(png,format='PNG')
-a,b=st.columns(2)
-a.download_button('Unduh tabel CSV',buf.getvalue(),f'{key}_{roi}.csv','text/csv')
-b.download_button('Unduh foto hasil',png.getvalue(),f'{key}_{roi}.png','image/png')
+st.download_button('Unduh tabel CSV',buf.getvalue(),f"{'_'.join(models)}_{'_'.join(methods)}.csv",'text/csv')
+# Satu unduhan resolusi penuh sesuai permintaan, bukan empat buffer PNG.
+options={k+' · '+m:(k,m) for k,m in results}
+chosen=options[st.selectbox('Foto hasil yang akan diunduh',list(options))]
+if st.button('Siapkan foto hasil'):
+    png=io.BytesIO()
+    draw(im,results[chosen][0]).save(png,format='PNG')
+    st.download_button('Unduh foto hasil',png.getvalue(),'_'.join(chosen)+'.png','image/png')
+    del png
