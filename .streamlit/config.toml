@@ -1,0 +1,14 @@
+[theme]
+base = "light"
+primaryColor = "#16694e"
+backgroundColor = "#fcfcf8"
+secondaryBackgroundColor = "#edf3ea"
+textColor = "#142e25"
+[server]
+headless = true
+maxUploadSize = 10
+fileWatcherType = "none"
+[client]
+showErrorDetails = "none"
+[browser]
+gatherUsageStats = false
