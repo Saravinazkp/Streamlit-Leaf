@@ -72,6 +72,13 @@ def prepare(source,directory):
                 n+=1
         (dest/'parts.json').write_text(json.dumps(dict(count=n,sha=sha(zpath))))
     unpack(dest)
-if __name__=='__main__':
+if __name__ == "__main__":
     import sys
-    prepare(sys.argv[1],Path(__file__).parent/'weights')
+
+    if len(sys.argv) > 1:
+        prepare(
+            sys.argv[1],
+            Path(__file__).parent / "weights"
+        )
+    else:
+        print("Weights sudah tersedia. Jalankan app.py.")
