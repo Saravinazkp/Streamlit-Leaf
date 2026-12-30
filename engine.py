@@ -1,5 +1,5 @@
 """Inferensi klasifikasi daun. Bobot hanya dari pemilik aplikasi."""
-import os,math,gc,threading,time,shutil,logging 
+import os,math,gc,threading,time,shutil,logging
 os.environ.setdefault('USE_TF','0')
 os.environ.setdefault('TF_FORCE_GPU_ALLOW_GROWTH','true')
 os.environ.setdefault('TOKENIZERS_PARALLELISM','false')
@@ -131,9 +131,23 @@ def verified_sam():
             tmp.unlink(missing_ok=True)
     raise RuntimeError('Checkpoint SAM ViT-B belum diperoleh. Periksa koneksi atau file lokal. '+str(errors))
 
+class SAMError(RuntimeError):
+    pass
+
+def sam_step(stage,fn,*args,**kwargs):
+    if "ROI" not in stage:logging.getLogger("herbarium").warning("M4 | %s",stage)
+    try:
+        return fn(*args,**kwargs)
+    except Exception as exc:
+        raise SAMError(f"M4 gagal saat {stage} ({type(exc).__name__}). Lihat log server.") from exc
+
 def sam_model():
-    from segment_anything import sam_model_registry,SamPredictor
-    return SamPredictor(sam_model_registry['vit_b'](checkpoint=str(verified_sam())).eval().to(device))
+    try:
+        from segment_anything import sam_model_registry,SamPredictor
+    except ImportError as exc:
+        raise SAMError("M4 gagal mengimpor segment_anything. Periksa requirements.txt dan log instalasi.") from exc
+    path=sam_step('unduh dan verifikasi bobot SAM',verified_sam)
+    return sam_step('memuat SAM ViT-B',lambda:SamPredictor(sam_model_registry['vit_b'](checkpoint=str(path)).eval().to(device)))
 import cv2,itertools
 CACHE_SIZE,FRAME_CTX,IMG_SIZE,EVAL_MARGIN=320,1.5,SIDE,MARGIN
 class_names=CLASSES
@@ -261,7 +275,7 @@ class Engine:
         self.lock=threading.RLock()
         self.net=self.locate=self.sam=self.cam=None
         self.key=None
-        self.lean=device.type=='cpu'
+        self.lean=device.type=='cpu' and os.getenv('LEAF_KEEP_MODELS','0')!='1'
     def classifier(self,key):
         global tf
         if self.key==key:return
@@ -291,42 +305,74 @@ class Engine:
             self.classifier(key)
             return cam_mobile(crop,self.cam) if key=='MobileNetV2' else cam_dino(crop,self.net)
     def run(self,im,key,method):
+        rows,crops,vote_result,secs,_=self.analyze(im,key,method,{})
+        return rows,crops,vote_result,secs
+
+    def analyze(self,im,key,method,memo):
+        # memo dimiliki satu sesi dan satu foto, tidak disimpan dalam model global.
+        start=time.perf_counter()
+        marks={}
+        last=start
+        def mark(label):
+            nonlocal last
+            t=time.perf_counter()
+            marks[label]=round(t-last,3)
+            last=t
         with self.lock:
-            start=time.perf_counter()
-            if self.lean:
-                self.net=self.key=self.cam=None
-                gc.collect()
-            if self.locate is None:self.locate=detector()
-            boxes=self.locate(im)
-            if self.lean:
-                self.locate=None
-                gc.collect()
-            if not boxes:return [],[],None,time.perf_counter()-start
-            if len(boxes)>120:raise ValueError('Lebih dari 120 kandidat. Gunakan foto lebih dekat.')
-            arr=np.array(im)
-            rois=[]
-            try:
-                if method=='M4':
-                    if self.sam is None:self.sam=sam_model()
-                    self.sam.set_image(arr)
-                for i,(box,score) in enumerate(boxes,1):
-                    g=dict(rect=box,angle=0.,fallback='')
-                    if method=='M4':
-                        masks,scores,_=self.sam.predict(box=np.array(box,dtype=np.float32),multimask_output=True)
-                        g=geometry(masks,scores,box)
-                        del masks
-                    rois.append(dict(id=i,box=box,score=score,**g))
-            finally:
-                if self.sam is not None:self.sam.reset_image()
-                if self.lean:
-                    self.sam=None
+            mark('Antrean')
+            if 'boxes' not in memo:
+                if self.lean and self.net is not None:
+                    self.net=self.key=self.cam=None
                     gc.collect()
+                if self.locate is None:self.locate=detector()
+                mark('Siapkan Grounding DINO')
+                try:memo['boxes']=self.locate(im)
+                finally:
+                    if self.lean:
+                        self.locate=None
+                        gc.collect()
+                mark('Deteksi dan pelepasan memori')
+            else:mark('Deteksi dari sesi')
+            boxes=memo['boxes']
+            if not boxes:return [],[],None,time.perf_counter()-start,marks
+            if len(boxes)>120:raise ValueError('Lebih dari 120 kandidat. Gunakan foto lebih dekat.')
+            arr=np.asarray(im)
+            if method not in memo:
+                rois=[]
+                try:
+                    if method=='M4':
+                        if self.lean and self.net is not None:
+                            self.net=self.key=self.cam=None
+                            gc.collect()
+                        if self.sam is None:self.sam=sam_model()
+                        mark('Siapkan SAM')
+                        sam_step('enkoding gambar SAM',self.sam.set_image,np.ascontiguousarray(arr))
+                        mark('Enkoding gambar SAM')
+                    for i,(box,score) in enumerate(boxes,1):
+                        g=dict(rect=box,angle=0.,fallback='')
+                        if method=='M4':
+                            masks,scores,_=sam_step(f'segmentasi ROI {i}',self.sam.predict,box=np.array(box,dtype=np.float32),multimask_output=True)
+                            g=sam_step(f'geometri ROI {i}',geometry,masks,scores,box)
+                            del masks
+                        rois.append(dict(id=i,box=box,score=score,**g))
+                finally:
+                    if self.sam is not None:self.sam.reset_image()
+                    if self.lean and self.sam is not None:
+                        self.sam=None
+                        gc.collect()
+                memo[method]=rois
+                mark('Geometri '+method)
+            else:mark('Geometri dari sesi')
+            rois=[dict(b) for b in memo[method]]
             self.classifier(key)
+            mark('Siapkan classifier')
             crops=[frame224(rotated_crop(arr,r['rect'],r['angle'])) for r in rois]
+            mark('Crop dan resize')
             for i in range(0,len(crops),8):
                 probs=self.probability(np.stack(crops[i:i+8]).astype(np.float32))
                 if not np.isfinite(probs).all():raise ValueError('Output model tidak valid.')
                 for r,q in zip(rois[i:i+8],probs):
                     r.update(label=CLASSES[int(q.argmax())],confidence=float(q.max()),probs=q.tolist())
             outcome=vote([r['label'] for r in rois],[r['confidence'] for r in rois],'first')
-            return rois,crops,outcome,time.perf_counter()-start
+            mark('Klasifikasi dan voting')
+            return rois,crops,outcome,time.perf_counter()-start,marks
