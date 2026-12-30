@@ -1,5 +1,5 @@
 """Inferensi klasifikasi daun. Bobot hanya dari pemilik aplikasi."""
-import os,math,gc,threading,time
+import os,math,gc,threading,time,shutil,logging 
 os.environ.setdefault('USE_TF','0')
 os.environ.setdefault('TF_FORCE_GPU_ALLOW_GROWTH','true')
 os.environ.setdefault('TOKENIZERS_PARALLELISM','false')
