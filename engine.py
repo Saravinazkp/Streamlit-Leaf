@@ -141,13 +141,91 @@ def sam_step(stage,fn,*args,**kwargs):
     except Exception as exc:
         raise SAMError(f"M4 gagal saat {stage} ({type(exc).__name__}). Lihat log server.") from exc
 
+# Mode CPU Streamlit. Bobot dan operasi SAM tetap menggunakan float32.
+import ctypes
+import sys
+from types import MethodType
+
+def release_memory():
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL(None).malloc_trim(0)
+        except (AttributeError, OSError):
+            pass
+
+def memory_log(stage):
+    """RSS proses dan penggunaan seluruh cgroup (termasuk cache file)."""
+    try:
+        rss = next(line for line in Path('/proc/self/status').read_text().splitlines()
+                   if line.startswith('VmRSS:'))
+        msg = f'RSS {int(rss.split()[1])/1024:.0f} MiB'
+    except (OSError, ValueError, StopIteration, IndexError):
+        msg = 'RSS tak tersedia'
+    root = Path('/sys/fs/cgroup')
+    for field in ('memory.current','memory.max','memory.events'):
+        try:
+            val = (root/field).read_text().strip()
+            if field == 'memory.events':
+                val = ','.join(x for x in val.splitlines() if x.startswith('oom'))
+            elif val.isdigit():
+                val = f'{int(val)/1048576:.0f} MiB'
+            msg += f' | {field} {val}'
+        except OSError:
+            pass
+    print(f'RAM | {stage} | {msg}', flush=True)
+
+def _global_attention(self, x):
+    """SAM ViT-B. Satu head lengkap per iterasi, tanpa memangkas token.
+    Mengikuti Attention.forward di segment_anything/modeling/image_encoder.py
+    (Meta Platforms, Inc. and affiliates, Apache-2.0).
+    """
+    from segment_anything.modeling.image_encoder import add_decomposed_rel_pos
+    B, H, W, _ = x.shape
+    qkv = self.qkv(x).reshape(B,H*W,3,self.num_heads,-1).permute(2,0,3,1,4)
+    q,k,v = qkv.reshape(3,B*self.num_heads,H*W,-1).unbind(0)
+    parts = []
+    for i in range(q.shape[0]):
+        qi = q[i:i+1]
+        attn = (qi * self.scale) @ k[i:i+1].transpose(-2,-1)
+        if self.use_rel_pos:
+            attn = add_decomposed_rel_pos(
+                attn, qi, self.rel_pos_h, self.rel_pos_w, (H,W), (H,W))
+        attn = attn.softmax(dim=-1)
+        parts.append(attn @ v[i:i+1])
+        del attn
+    out = torch.cat(parts,dim=0).view(B,self.num_heads,H,W,-1)
+    return self.proj(out.permute(0,2,3,1,4).reshape(B,H,W,-1))
+
+def _load_sam(factory, predictor, path):
+    if device.type != 'cpu':
+        return predictor(factory(checkpoint=str(path)).eval().to(device))
+    # File asli terverifikasi. mmap menghindari salinan penuh saat membaca bobot.
+    model = factory(checkpoint=None)
+    state = torch.load(str(path), map_location='cpu', weights_only=True, mmap=True)
+    model.load_state_dict(state, strict=True, assign=True)
+    del state
+    model.eval()
+    if os.getenv('LEAF_SAM_REFERENCE','0') != '1':
+        count = 0
+        for block in model.image_encoder.blocks:
+            if block.window_size == 0:
+                block.attn.forward = MethodType(_global_attention, block.attn)
+                count += 1
+        if count != 4:
+            raise RuntimeError('Arsitektur SAM ViT-B tidak sesuai. Periksa versi segment-anything.')
+        print('M4 | SAM ViT-B FP32 | 4 blok global | 1 head per iterasi',flush=True)
+    release_memory()
+    memory_log('SAM siap')
+    return predictor(model)
+
 def sam_model():
     try:
         from segment_anything import sam_model_registry,SamPredictor
     except ImportError as exc:
         raise SAMError("M4 gagal mengimpor segment_anything. Periksa requirements.txt dan log instalasi.") from exc
     path=sam_step('unduh dan verifikasi bobot SAM',verified_sam)
-    return sam_step('memuat SAM ViT-B',lambda:SamPredictor(sam_model_registry['vit_b'](checkpoint=str(path)).eval().to(device)))
+    return sam_step('memuat SAM ViT-B',_load_sam,sam_model_registry['vit_b'],SamPredictor,path)
 import cv2,itertools
 CACHE_SIZE,FRAME_CTX,IMG_SIZE,EVAL_MARGIN=320,1.5,SIDE,MARGIN
 class_names=CLASSES
@@ -275,7 +353,7 @@ class Engine:
         self.lock=threading.RLock()
         self.net=self.locate=self.sam=self.cam=None
         self.key=None
-        self.lean=device.type=='cpu' and os.getenv('LEAF_KEEP_MODELS','0')!='1'
+        self.lean=device.type=='cpu'  # Selalu hemat RAM untuk deployment CPU
     def classifier(self,key):
         global tf
         if self.key==key:return
@@ -323,14 +401,14 @@ class Engine:
             if 'boxes' not in memo:
                 if self.lean and self.net is not None:
                     self.net=self.key=self.cam=None
-                    gc.collect()
+                    release_memory()
                 if self.locate is None:self.locate=detector()
                 mark('Siapkan Grounding DINO')
                 try:memo['boxes']=self.locate(im)
                 finally:
                     if self.lean:
                         self.locate=None
-                        gc.collect()
+                        release_memory()
                 mark('Deteksi dan pelepasan memori')
             else:mark('Deteksi dari sesi')
             boxes=memo['boxes']
@@ -344,9 +422,19 @@ class Engine:
                         if self.lean and self.net is not None:
                             self.net=self.key=self.cam=None
                             gc.collect()
+                        if self.lean:
+                            release_memory()
+                        memory_log('sebelum SAM')
                         if self.sam is None:self.sam=sam_model()
                         mark('Siapkan SAM')
-                        sam_step('enkoding gambar SAM',self.sam.set_image,np.ascontiguousarray(arr))
+                        with torch.inference_mode():
+                            sam_step('enkoding gambar SAM',self.sam.set_image,np.ascontiguousarray(arr))
+                        # SamPredictor.predict hanya memakai embedding, prompt encoder dan decoder.
+                        # Dalam mode hemat, predictor selalu dibuang setelah satu foto.
+                        if self.lean and hasattr(self.sam,'model'):
+                            self.sam.model.image_encoder.blocks = nn.ModuleList()  # img_size dipakai postprocess_masks
+                            release_memory()
+                        memory_log('selesai enkoding SAM')
                         mark('Enkoding gambar SAM')
                     for i,(box,score) in enumerate(boxes,1):
                         g=dict(rect=box,angle=0.,fallback='')
@@ -359,7 +447,8 @@ class Engine:
                     if self.sam is not None:self.sam.reset_image()
                     if self.lean and self.sam is not None:
                         self.sam=None
-                        gc.collect()
+                        release_memory()
+                        memory_log('SAM dilepas')
                 memo[method]=rois
                 mark('Geometri '+method)
             else:mark('Geometri dari sesi')
@@ -369,7 +458,7 @@ class Engine:
             crops=[frame224(rotated_crop(arr,r['rect'],r['angle'])) for r in rois]
             mark('Crop dan resize')
             for i in range(0,len(crops),8):
-                probs=self.probability(np.stack(crops[i:i+8]).astype(np.float32))
+                probs=self.probability(np.stack(crops[i:i+8]).astype(np.float32,copy=False))
                 if not np.isfinite(probs).all():raise ValueError('Output model tidak valid.')
                 for r,q in zip(rois[i:i+8],probs):
                     r.update(label=CLASSES[int(q.argmax())],confidence=float(q.max()),probs=q.tolist())
